@@ -20,6 +20,8 @@ except ImportError:
     BEAUTIFULSOUP_AVAILABLE = False
     print("BeautifulSoup not available, using basic HTML parsing")
 
+from climbnz_matcher import ClimbNZMatcher
+
 
 class ArthursPassScraper:
     def __init__(self, use_cache=True, clear_cache=False, limit_mountains=None):
@@ -83,13 +85,13 @@ class ArthursPassScraper:
         with open(cache_file, 'w', encoding='utf-8') as f:
             f.write(content)
         
-    def get_page_content(self, url):
+    def get_page_content(self, url, return_cache_status=False):
         """Fetch page content with error handling and caching"""
         # Check cache first
         cached_content = self.get_cached_content(url)
         if cached_content:
             print(f"Using cached content for {url}")
-            return cached_content
+            return (cached_content, True) if return_cache_status else cached_content
             
         try:
             print(f"Fetching {url}")
@@ -100,20 +102,20 @@ class ArthursPassScraper:
             # Always cache the content, even if request failed
             self.cache_content(url, content)
             print(f"Cached response for {url} ({len(content)} bytes)")
-            return content
+            return (content, False) if return_cache_status else content
         except requests.RequestException as e:
             print(f"Error fetching {url}: {e}")
             # Cache empty content for failed requests to avoid repeated attempts
             self.cache_content(url, "")
-            return None
+            return (None, False) if return_cache_status else None
     
-    def post_page_content(self, url, data):
+    def post_page_content(self, url, data, return_cache_status=False):
         """POST request with caching"""
         # Check cache first
         cached_content = self.get_cached_content(url, data)
         if cached_content:
             print(f"Using cached POST response for {url}")
-            return cached_content
+            return (cached_content, True) if return_cache_status else cached_content
             
         try:
             print(f"POSTing to {url}")
@@ -124,12 +126,12 @@ class ArthursPassScraper:
             # Always cache the content
             self.cache_content(url, content, data)
             print(f"Cached POST response for {url} ({len(content)} bytes)")
-            return content
+            return (content, False) if return_cache_status else content
         except requests.RequestException as e:
             print(f"Error POSTing to {url}: {e}")
             # Cache empty content for failed requests
             self.cache_content(url, "", data)
-            return None
+            return (None, False) if return_cache_status else None
             
     def extract_mountains_from_dropdown(self, html_content):
         """Extract mountain names from the dropdown menu"""
@@ -222,18 +224,45 @@ class ArthursPassScraper:
             'submit1': ' RETRIEVE '
         }
         
-        content = self.post_page_content(self.wiki_url, form_data)
-        if not content:
-            return {} if not return_content else ({}, "")
+        if return_content:
+            result = self.post_page_content(self.wiki_url, form_data, return_cache_status=True)
+            if len(result) == 2:
+                content, was_cached = result
+            else:
+                content, was_cached = result, False
+        else:
+            content = self.post_page_content(self.wiki_url, form_data)
+            was_cached = False
             
-        # Extract route details from the returned HTML
+        if not content:
+            return {} if not return_content else ({}, "", False)
+            
+        # Generate route URL
+        route_url = f"{self.base_url}index.php?page=59&mountain={mountain_value}&route={route_value}"
+        
+        # Extract route details from the returned HTML in reference format
         route_details = {
-            'mountain': mountain_value,
-            'route': route_value,
+            'link': route_url,
+            'name': '',
+            'grade': None,
+            'topo_ref': None,
+            'image': None,
+            'length': None,
+            'pitches': None,
+            'quality': None,
             'description': '',
+            # Arthur's Pass specific fields
+            'mountain': mountain_value,
+            'route_value': route_value,
             'grades': {},
-            'images': {},
-            'comments': []
+            'ascent_time': None,
+            'route_section': None,
+            'climb_height': None,
+            'trad': None,
+            'bolts': None,
+            'route_image': None,
+            'hi_res_image': None,
+            'condition_image': None
         }
         
         # Parse all grading systems from the grades section
@@ -251,6 +280,10 @@ class ArthursPassScraper:
                 
                 if grade_value:  # Only store non-empty grades
                     route_details['grades'][grade_type] = grade_value
+                    
+                    # Map NZAC grade to main 'grade' field to match reference format
+                    if grade_type == 'NZAC':
+                        route_details['grade'] = grade_value
             
         # Extract route description
         desc_match = re.search(r'<b>Route Description:</b><br />\s*([^<]*(?:<br\s*/?>[^<]*)*)', content, re.DOTALL)
@@ -301,7 +334,11 @@ class ArthursPassScraper:
             if not thumbnail_url.startswith('http'):
                 thumbnail_url = urljoin(self.base_url, thumbnail_url)
                 
-            route_details['images']['route_image'] = {
+            # Set the main image field (using full-size URL)
+            route_details['image'] = full_size_url
+            
+            # Also store in Arthur's Pass specific field
+            route_details['route_image'] = {
                 'full_size_url': full_size_url,
                 'thumbnail_url': thumbnail_url,
                 'title': route_img_match.group(2)
@@ -320,7 +357,7 @@ class ArthursPassScraper:
             if not url.startswith('http'):
                 url = urljoin(self.base_url, url)
                 
-            route_details['images']['hi_res_image'] = {
+            route_details['hi_res_image'] = {
                 'url': url,
                 'size': size
             }
@@ -337,14 +374,152 @@ class ArthursPassScraper:
             if not thumbnail_url.startswith('http'):
                 thumbnail_url = urljoin(self.base_url, thumbnail_url)
                 
-            route_details['images']['condition_image'] = {
+            route_details['condition_image'] = {
                 'page_url': page_url,
                 'thumbnail_url': thumbnail_url
             }
         
         if return_content:
-            return route_details, content
+            return route_details, content, was_cached
         return route_details
+    
+    def get_route_details_with_cache_status(self, mountain_value, route_value):
+        """Get route details and return cache status for sleep optimization"""
+        result = self.post_page_content(self.wiki_url, {
+            'procode': 'ytrefvgrdfg1256',
+            'task': 'mtnwikiget', 
+            'mountain_name': mountain_value,
+            'mountain_routes': route_value,
+            'submit1': ' RETRIEVE '
+        }, return_cache_status=True)
+        
+        if len(result) == 2:
+            content, was_cached = result
+        else:
+            content, was_cached = result, False
+            
+        if not content:
+            return {}, was_cached
+            
+        # Use the same processing logic as get_route_details
+        route_url = f"{self.base_url}index.php?page=59&mountain={mountain_value}&route={route_value}"
+        route_details = {
+            'link': route_url,
+            'name': '',
+            'grade': None,
+            'topo_ref': None,
+            'image': None,
+            'length': None,
+            'pitches': None,
+            'quality': None,
+            'description': '',
+            'mountain': mountain_value,
+            'route_value': route_value,
+            'grades': {},
+            'ascent_time': None,
+            'route_section': None,
+            'climb_height': None,
+            'trad': None,
+            'bolts': None,
+            'route_image': None,
+            'hi_res_image': None,
+            'condition_image': None
+        }
+        
+        # Parse grades
+        grades_match = re.search(r'<b>Grades:</b><ul[^>]*>(.*?)</ul>', content, re.DOTALL)
+        if grades_match:
+            grades_html = grades_match.group(1)
+            grade_entries = re.findall(r'<li><b>([^:]+):</b>\s*([^<]+)</li>', grades_html)
+            for grade_type, grade_value in grade_entries:
+                grade_type = re.sub(r'&nbsp;', ' ', grade_type).strip()
+                grade_value = grade_value.strip()
+                
+                if grade_value:
+                    route_details['grades'][grade_type] = grade_value
+                    if grade_type == 'NZAC':
+                        route_details['grade'] = grade_value
+        
+        # Parse description
+        desc_match = re.search(r'<b>Route Description:</b><br />\s*([^<]*(?:<br\s*/?>[^<]*)*)', content, re.DOTALL)
+        if desc_match:
+            description = desc_match.group(1).strip()
+            description = re.sub(r'<br\s*/?>', ' ', description)
+            description = re.sub(r'&#109;', 'm', description)
+            route_details['description'] = description.strip()
+            
+        # Parse other route details
+        ascent_match = re.search(r'<b>Ascent Time:</b>\s*([^<\n]+)', content)
+        if ascent_match:
+            route_details['ascent_time'] = ascent_match.group(1).strip()
+            
+        section_match = re.search(r'<b>Route Section:</b>\s*([^<\n]+)', content)
+        if section_match:
+            route_details['route_section'] = section_match.group(1).strip()
+            
+        height_match = re.search(r'<b>Climb Height:</b>\s*([^<\n]+)', content)
+        if height_match:
+            height = height_match.group(1).strip()
+            height = re.sub(r'&#109;', 'm', height)
+            route_details['climb_height'] = height
+            
+        trad_match = re.search(r'<b>Trad:</b>\s*([^<\n]+)', content)
+        if trad_match:
+            route_details['trad'] = trad_match.group(1).strip()
+            
+        bolts_match = re.search(r'<b>Bolts:</b>\s*([^<\n]+)', content)
+        if bolts_match:
+            route_details['bolts'] = bolts_match.group(1).strip()
+            
+        # Parse images
+        route_img_match = re.search(r'<b>Route Image:</b><br /><a[^>]*href="([^"]+)"[^>]*title="([^"]*)"[^>]*><img src="([^"]+)"', content)
+        if route_img_match:
+            full_size_url = route_img_match.group(1)
+            thumbnail_url = route_img_match.group(3)
+            
+            if not full_size_url.startswith('http'):
+                full_size_url = urljoin(self.base_url, full_size_url)
+            if not thumbnail_url.startswith('http'):
+                thumbnail_url = urljoin(self.base_url, thumbnail_url)
+                
+            route_details['image'] = full_size_url
+            route_details['route_image'] = {
+                'full_size_url': full_size_url,
+                'thumbnail_url': thumbnail_url,
+                'title': route_img_match.group(2)
+            }
+            
+        hires_match = re.search(r'<b>Hi-Res&nbsp;Image:</b><br /><a href=\'([^\']+)\' target=\'_blank\'>Download&nbsp;\(([^)]+)\)</a>', content)
+        if hires_match:
+            size = hires_match.group(2).strip()
+            url = hires_match.group(1)
+            
+            size = re.sub(r'&nbsp;', ' ', size)
+            
+            if not url.startswith('http'):
+                url = urljoin(self.base_url, url)
+                
+            route_details['hi_res_image'] = {
+                'url': url,
+                'size': size
+            }
+            
+        condition_img_match = re.search(r'<b>Condition Image:</b><br />\s*<a[^>]*href="([^"]+)"[^>]*><img src="([^"]+)"', content)
+        if condition_img_match:
+            page_url = condition_img_match.group(1)
+            thumbnail_url = condition_img_match.group(2)
+            
+            if not page_url.startswith('http'):
+                page_url = urljoin(self.base_url, page_url)
+            if not thumbnail_url.startswith('http'):
+                thumbnail_url = urljoin(self.base_url, thumbnail_url)
+                
+            route_details['condition_image'] = {
+                'page_url': page_url,
+                'thumbnail_url': thumbnail_url
+            }
+        
+        return route_details, was_cached
     
     def extract_mountain_info(self, mountain_data, content):
         """Extract mountain-level information from route content"""
@@ -361,20 +536,18 @@ class ArthursPassScraper:
         if nztm_match:
             easting = nztm_match.group(1)
             northing = nztm_match.group(2)
-            mountain_data['coordinates']['nztm'] = {
+            mountain_data['nztm'] = {
                 'easting': int(easting),
                 'northing': int(northing)
             }
             
-        # Extract lat/lon from TopoMap link
+        # Extract lat/lon from TopoMap link and set as latlng array
         topomap_match = re.search(r'<b>TopoMap Link:</b>\s*<a href="[^"]*ll=([^,]+),([^&"]+)', content)
         if topomap_match:
             latitude = float(topomap_match.group(1))
             longitude = float(topomap_match.group(2))
-            mountain_data['coordinates']['lat_lon'] = {
-                'latitude': latitude,
-                'longitude': longitude
-            }
+            # Format as array like the reference JSON
+            mountain_data['latlng'] = [str(latitude), str(longitude)]
             
         # Extract park
         park_match = re.search(r'<b>Park:</b>\s*([^<\n]+)', content)
@@ -382,37 +555,63 @@ class ArthursPassScraper:
             mountain_data['park'] = park_match.group(1).strip()
     
     def scrape_mountain_data(self, mountain):
-        """Scrape detailed data for a specific mountain"""
+        """Scrape detailed data for a specific mountain - returns (mountain_data, any_network_requests_made)"""
+        # Generate URL for this mountain (since Arthur's Pass doesn't have individual URLs)
+        mountain_url = f"{self.base_url}index.php?page=59&mountain={mountain['value']}"
+        
         mountain_data = {
+            'link': mountain_url,
             'name': mountain['name'],
-            'value': mountain['value'],
-            'coordinates': {},
-            'routes': []
+            'altitude': None,
+            'access': None,
+            'description': None,
+            'latlng': None,
+            'routes': [],
+            'image': None,
+            # Additional Arthur's Pass specific fields
+            'mountain_value': mountain['value'],
+            'park': None,
+            'nztm': None
         }
+        
+        # Track if any network requests were made for this mountain
+        any_network_requests = False
         
         # Get list of routes for this mountain
         routes = self.get_mountain_routes(mountain['value'])
         
-        # Get mountain-level information from the first route (to extract coordinates, altitude, etc.)
-        mountain_info_extracted = False
+        # Filter out "All routes" entries - these are summaries, not actual routes
+        actual_routes = []
+        all_routes_entry = None
         
-        # Get detailed information for each route
+        for route in routes:
+            route_name = route.get('name', '').lower()
+            if route_name.startswith('all routes'):
+                all_routes_entry = route  # Save for mountain info extraction
+                print(f"    Skipping summary entry: {route['name']}")
+            else:
+                actual_routes.append(route)
+        
+        # Get mountain-level information from "All routes" entry if available, otherwise first actual route
+        mountain_info_extracted = False
+        info_source_route = all_routes_entry if all_routes_entry else (actual_routes[0] if actual_routes else None)
+        
+        # Extract mountain info from the best available source first
+        if not mountain_info_extracted and info_source_route:
+            print(f"    Extracting mountain info from: {info_source_route['name']}")
+            result = self.get_route_details(mountain['value'], info_source_route['value'], return_content=True)
+            if len(result) == 3:
+                _, content, _ = result
+                if content:
+                    self.extract_mountain_info(mountain_data, content)
+                    mountain_info_extracted = True
+        
+        # Get detailed information for each actual route
         detailed_routes = []
-        for i, route in enumerate(routes):
+        for i, route in enumerate(actual_routes):
             print(f"    Fetching route: {route['name']}")
             
-            # Get route details and content for mountain info extraction on first route
-            if not mountain_info_extracted:
-                result = self.get_route_details(mountain['value'], route['value'], return_content=True)
-                if len(result) == 2:
-                    route_details, content = result
-                    if content:
-                        self.extract_mountain_info(mountain_data, content)
-                        mountain_info_extracted = True
-                else:
-                    route_details = result
-            else:
-                route_details = self.get_route_details(mountain['value'], route['value'])
+            route_details, was_cached = self.get_route_details_with_cache_status(mountain['value'], route['value'])
             
             if route_details:
                 # Merge route info with details
@@ -425,11 +624,19 @@ class ArthursPassScraper:
                 # Fallback to basic route info
                 detailed_routes.append(route)
             
-            # Be polite to the server
-            time.sleep(0.5)
+            # Track if any network request was made
+            if not was_cached:
+                any_network_requests = True
+            
+            # Only sleep if we made an actual network request (not cached)
+            if not was_cached:
+                print(f"      Sleeping 0.5s (network request made)")
+                time.sleep(0.5)
+            else:
+                print(f"      No sleep needed (cached response)")
         
         mountain_data['routes'] = detailed_routes
-        return mountain_data
+        return mountain_data, any_network_requests
     
     def scrape_all_mountains(self):
         """Main scraping method"""
@@ -457,14 +664,24 @@ class ArthursPassScraper:
         all_mountain_data = []
         for i, mountain in enumerate(mountains, 1):
             print(f"Processing {i}/{len(mountains)}: {mountain['name']}")
-            mountain_data = self.scrape_mountain_data(mountain)
+            mountain_data, any_network_requests = self.scrape_mountain_data(mountain)
             all_mountain_data.append(mountain_data)
             
-            # Be polite to the server
-            time.sleep(1)
+            # Only sleep between mountains if network requests were made
+            if any_network_requests:
+                print(f"  Sleeping 1s (network requests made for this mountain)")
+                time.sleep(1)
+            else:
+                print(f"  No sleep needed (all cached responses for this mountain)")
         
-        self.mountains = all_mountain_data
-        return all_mountain_data
+        # Convert to object keyed by URLs (matching reference format)
+        mountains_by_url = {}
+        for mountain in all_mountain_data:
+            url = mountain['link']
+            mountains_by_url[url] = mountain
+        
+        self.mountains = mountains_by_url
+        return mountains_by_url
     
     def save_to_json(self, filename="arthurs_pass_mountains.json"):
         """Save scraped data to JSON file"""
@@ -481,11 +698,12 @@ class ArthursPassScraper:
         print(f"\nScraping Summary:")
         print(f"Total mountains: {len(self.mountains)}")
         
-        total_routes = sum(len(m.get('routes', [])) for m in self.mountains)
+        total_routes = sum(len(m.get('routes', [])) for m in self.mountains.values())
         print(f"Total routes: {total_routes}")
         
         print(f"\nMountains found:")
-        for mountain in self.mountains[:10]:  # Show first 10
+        mountain_list = list(self.mountains.values())[:10]  # Show first 10
+        for mountain in mountain_list:
             route_count = len(mountain.get('routes', []))
             print(f"  - {mountain['name']} ({route_count} routes)")
         
@@ -499,6 +717,8 @@ def main():
     parser.add_argument('--clear-cache', action='store_true', help='Clear cache before running')
     parser.add_argument('--output', '-o', default='arthurs_pass_mountains.json', help='Output file name')
     parser.add_argument('--limit', '-l', type=int, help='Limit number of mountains to scrape (for testing)')
+    parser.add_argument('--match-climbnz', type=str, help='Path to ClimbNZ mountains.json file for fuzzy matching')
+    parser.add_argument('--no-climbnz', action='store_true', help='Skip ClimbNZ fuzzy matching (matching is done by default)')
     
     args = parser.parse_args()
     
@@ -512,6 +732,27 @@ def main():
     mountains = scraper.scrape_all_mountains()
     
     if mountains:
+        # Handle ClimbNZ matching (default behavior)
+        if not args.no_climbnz:
+            print("\nPerforming ClimbNZ fuzzy matching...")
+            
+            matcher = ClimbNZMatcher()
+            
+            # Use local file if provided, otherwise download
+            if args.match_climbnz:
+                if matcher.load_climbnz_data(args.match_climbnz):
+                    mountains = matcher.add_climbnz_matches(mountains)
+                else:
+                    print("Failed to load local ClimbNZ data, trying download...")
+                    if matcher.download_climbnz_data():
+                        mountains = matcher.add_climbnz_matches(mountains)
+            else:
+                # Default: download ClimbNZ data
+                if matcher.download_climbnz_data():
+                    mountains = matcher.add_climbnz_matches(mountains)
+        else:
+            print("\nSkipping ClimbNZ fuzzy matching (--no-climbnz specified)")
+        
         scraper.save_to_json(args.output)
         scraper.print_summary()
     else:
