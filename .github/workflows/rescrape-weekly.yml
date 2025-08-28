@@ -1,0 +1,105 @@
+name: Weekly Arthur's Pass Data Update
+
+on:
+  schedule:
+    # Run every Tuesday at 2:00 AM UTC (3:00 PM NZDT)
+    - cron: '0 2 * * 2'
+  workflow_dispatch: # Allow manual triggering
+
+jobs:
+  rescrape:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+        
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests beautifulsoup4 lxml
+        
+    - name: Clear cache and rescrape data
+      run: |
+        python3 arthurs_pass_scraper.py \
+          --clear-cache \
+          --output arthurs_pass_mountains.json
+          
+    - name: Check if data has changed
+      id: check_changes
+      run: |
+        git add arthurs_pass_mountains.json
+        if git diff --cached --quiet; then
+          echo "No changes detected"
+          echo "changes=false" >> $GITHUB_OUTPUT
+        else
+          echo "Changes detected"
+          echo "changes=true" >> $GITHUB_OUTPUT
+        fi
+        
+    - name: Get current date
+      id: date
+      run: |
+        echo "date=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
+        echo "datetime=$(date +'%Y-%m-%d %H:%M UTC')" >> $GITHUB_OUTPUT
+        
+    - name: Commit and push changes
+      if: steps.check_changes.outputs.changes == 'true'
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        
+        # Count mountains and routes for commit message
+        MOUNTAIN_COUNT=$(python3 -c "import json; data=json.load(open('arthurs_pass_mountains.json')); print(len(data))")
+        ROUTE_COUNT=$(python3 -c "import json; data=json.load(open('arthurs_pass_mountains.json')); print(sum(len(m.get('routes', [])) for m in data.values()))")
+        
+        git add arthurs_pass_mountains.json .cache/
+        git commit -m "📊 Weekly data update - ${{ steps.date.outputs.date }}
+        
+        Automatically updated Arthur's Pass climbing data:
+        - ${MOUNTAIN_COUNT} mountains scraped
+        - ${ROUTE_COUNT} routes documented  
+        - ClimbNZ fuzzy matching applied
+        - Updated: ${{ steps.date.outputs.datetime }}
+        
+        🤖 Generated with GitHub Actions"
+        
+        git push
+        
+    - name: Create summary
+      run: |
+        if [ "${{ steps.check_changes.outputs.changes }}" == "true" ]; then
+          MOUNTAIN_COUNT=$(python3 -c "import json; data=json.load(open('arthurs_pass_mountains.json')); print(len(data))")
+          ROUTE_COUNT=$(python3 -c "import json; data=json.load(open('arthurs_pass_mountains.json')); print(sum(len(m.get('routes', [])) for m in data.values()))")
+          
+          echo "## 📊 Weekly Arthur's Pass Data Update" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY  
+          echo "✅ **Successfully updated climbing data**" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **${MOUNTAIN_COUNT}** mountains scraped" >> $GITHUB_STEP_SUMMARY
+          echo "- **${ROUTE_COUNT}** routes documented" >> $GITHUB_STEP_SUMMARY
+          echo "- ClimbNZ fuzzy matching applied" >> $GITHUB_STEP_SUMMARY
+          echo "- Cache cleared and refreshed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Data updated on: **${{ steps.date.outputs.datetime }}**" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "## 📊 Weekly Arthur's Pass Data Update" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "ℹ️ **No changes detected**" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "The Arthur's Pass climbing data is up to date." >> $GITHUB_STEP_SUMMARY
+          echo "Checked on: **${{ steps.date.outputs.datetime }}**" >> $GITHUB_STEP_SUMMARY
+        fi
+        
+    - name: Archive cache as artifact
+      if: always()
+      uses: actions/upload-artifact@v3
+      with:
+        name: scraper-cache-${{ steps.date.outputs.date }}
+        path: .cache/
+        retention-days: 7
